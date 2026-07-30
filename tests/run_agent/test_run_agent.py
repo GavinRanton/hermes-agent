@@ -1944,6 +1944,122 @@ class TestConcurrentToolExecution:
         assert json.loads(result) == {"error": "Blocked"}
         assert agent._turns_since_memory == 5
 
+    def test_runtime_helper_resolver_exception_fails_closed_for_critical_tool(
+        self, agent, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "hermes_cli.plugins.resolve_pre_tool_block",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("resolver crashed")),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins.should_fail_closed_for_tool",
+            lambda tool_name: tool_name == "memory",
+        )
+        with patch(
+            "tools.memory_tool.memory_tool", side_effect=AssertionError("must not dispatch")
+        ):
+            result = agent._invoke_tool(
+                "memory", {"action": "add", "target": "memory", "content": "x"}, "task-1"
+            )
+
+        assert "critical pre_tool_call gate failed" in json.loads(result)["error"]
+
+    def test_managed_pipeline_resolver_exception_fails_closed_for_critical_tool(
+        self, agent, monkeypatch
+    ):
+        from agent import relay_tools, tool_executor
+
+        monkeypatch.setattr(
+            "hermes_cli.middleware.apply_tool_request_middleware",
+            lambda _name, args, **_kwargs: SimpleNamespace(payload=args, trace=[]),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.middleware.run_tool_execution_middleware",
+            lambda _name, args, callback, **_kwargs: callback(args),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins.resolve_pre_tool_block",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("resolver crashed")),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins.should_fail_closed_for_tool",
+            lambda tool_name: tool_name == "write_file",
+        )
+        monkeypatch.setattr(tool_executor, "_begin_tool_execution", lambda *_a, **_k: None)
+        monkeypatch.setattr(
+            relay_tools,
+            "execute",
+            lambda name, args, callback, **kwargs: (callback(args), args),
+        )
+
+        outcome = tool_executor._run_agent_tool_execution_middleware(
+            agent,
+            function_name="write_file",
+            function_args={"path": "reports/x.md", "content": "unsafe"},
+            effective_task_id="task-1",
+            tool_call_id="call-1",
+            execute=lambda args: (_ for _ in ()).throw(AssertionError("must not dispatch")),
+        )
+
+        assert outcome.blocked is True
+        assert "critical pre_tool_call gate failed" in json.loads(outcome.result)["error"]
+
+    def test_runtime_helper_resolver_exception_stays_fail_open_for_noncritical_tool(
+        self, agent, monkeypatch
+    ):
+        monkeypatch.setattr(
+            "hermes_cli.plugins.resolve_pre_tool_block",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("observer crashed")),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins.should_fail_closed_for_tool", lambda tool_name: False
+        )
+        with patch("tools.memory_tool.memory_tool", return_value=json.dumps({"ok": True})):
+            result = agent._invoke_tool(
+                "memory", {"action": "add", "target": "memory", "content": "x"}, "task-1"
+            )
+
+        assert json.loads(result) == {"ok": True}
+
+    def test_managed_pipeline_resolver_exception_stays_fail_open_for_noncritical_tool(
+        self, agent, monkeypatch
+    ):
+        from agent import relay_tools, tool_executor
+
+        monkeypatch.setattr(
+            "hermes_cli.middleware.apply_tool_request_middleware",
+            lambda _name, args, **_kwargs: SimpleNamespace(payload=args, trace=[]),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.middleware.run_tool_execution_middleware",
+            lambda _name, args, callback, **_kwargs: callback(args),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins.resolve_pre_tool_block",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("observer crashed")),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins.should_fail_closed_for_tool", lambda tool_name: False
+        )
+        monkeypatch.setattr(tool_executor, "_begin_tool_execution", lambda *_a, **_k: None)
+        monkeypatch.setattr(
+            relay_tools,
+            "execute",
+            lambda name, args, callback, **kwargs: (callback(args), args),
+        )
+
+        outcome = tool_executor._run_agent_tool_execution_middleware(
+            agent,
+            function_name="read_file",
+            function_args={"path": "source.md"},
+            effective_task_id="task-1",
+            tool_call_id="call-1",
+            execute=lambda args: "ok",
+        )
+
+        assert outcome.result == "ok"
+        assert outcome.blocked is False
+
 
 
 

@@ -76,6 +76,14 @@ class PluginToolOverrideError(PermissionError):
     """
 
 
+class CriticalPluginPolicyError(RuntimeError):
+    """Raised when a configured fail-closed plugin policy cannot be trusted."""
+
+
+class CriticalPluginHookError(RuntimeError):
+    """Raised when a configured fail-closed hook fails or returns bad data."""
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -268,6 +276,105 @@ def _get_enabled_plugins() -> Optional[set]:
         return set(enabled)
     except Exception:
         return None
+
+
+@dataclass(frozen=True)
+class FailClosedPluginPolicy:
+    """Validated profile policy for one critical plugin."""
+
+    plugin: str
+    protected_tools: frozenset[str]
+    required_hooks: frozenset[str]
+
+
+def _get_fail_closed_plugin_policies() -> List[FailClosedPluginPolicy]:
+    """Read and strictly validate ``plugins.fail_closed``.
+
+    Absence means the legacy fail-open posture. Once the key exists, malformed
+    data is an integrity failure: callers must block rather than guess which
+    tools were intended to be protected.
+    """
+    try:
+        from hermes_cli.config import load_config, read_user_config_raw
+
+        # ``load_config`` deliberately falls back to defaults on invalid YAML.
+        # A critical policy cannot distinguish "not configured" from "silently
+        # discarded" after that fallback, so force one strict raw parse first.
+        read_user_config_raw()
+        config = load_config()
+    except Exception as exc:
+        raise CriticalPluginPolicyError("fail-closed plugin configuration is unreadable") from exc
+
+    plugins_cfg = config.get("plugins") if isinstance(config, dict) else None
+    if not isinstance(plugins_cfg, dict) or "fail_closed" not in plugins_cfg:
+        return []
+
+    raw = plugins_cfg.get("fail_closed")
+    if not isinstance(raw, dict):
+        raise CriticalPluginPolicyError("plugins.fail_closed configuration must be a mapping")
+
+    policies: List[FailClosedPluginPolicy] = []
+    for plugin, spec in raw.items():
+        if not isinstance(plugin, str) or not plugin.strip() or not isinstance(spec, dict):
+            raise CriticalPluginPolicyError("plugins.fail_closed contains an invalid plugin entry")
+        protected = spec.get("protected_tools")
+        required = spec.get("required_hooks")
+        if (
+            not isinstance(protected, list)
+            or not protected
+            or not all(isinstance(item, str) and item.strip() for item in protected)
+            or not isinstance(required, list)
+            or not required
+            or not all(isinstance(item, str) and item.strip() for item in required)
+        ):
+            raise CriticalPluginPolicyError(
+                f"fail-closed policy for {plugin!r} requires non-empty string lists"
+            )
+        required_set = frozenset(item.strip() for item in required)
+        if "pre_tool_call" not in required_set:
+            raise CriticalPluginPolicyError(
+                f"fail-closed policy for {plugin!r} must require pre_tool_call"
+            )
+        policies.append(
+            FailClosedPluginPolicy(
+                plugin=plugin.strip(),
+                protected_tools=frozenset(item.strip() for item in protected),
+                required_hooks=required_set,
+            )
+        )
+    return policies
+
+
+def should_fail_closed_for_tool(tool_name: str) -> bool:
+    """Return whether a resolver failure must block ``tool_name``.
+
+    A malformed present policy blocks every tool because its intended scope
+    cannot be determined safely. Profiles without the key retain historical
+    fail-open behavior.
+    """
+    try:
+        policies = _get_fail_closed_plugin_policies()
+    except CriticalPluginPolicyError:
+        return True
+    return any(tool_name in policy.protected_tools for policy in policies)
+
+
+def get_pre_tool_resolution_failure_block(tool_name: str) -> Optional[str]:
+    """Return a block message when a resolver exception affects a critical tool."""
+    try:
+        critical = should_fail_closed_for_tool(tool_name)
+    except Exception:
+        # A resolver failure plus unreadable policy scope is indeterminate.
+        critical = True
+    return "BLOCKED: critical pre_tool_call gate failed" if critical else None
+
+
+def _fail_closed_policies_for_tool(tool_name: str) -> List[FailClosedPluginPolicy]:
+    return [
+        policy
+        for policy in _get_fail_closed_plugin_policies()
+        if tool_name in policy.protected_tools
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -1189,6 +1296,9 @@ class PluginContext:
                 ", ".join(sorted(VALID_HOOKS)),
             )
         self._manager._hooks.setdefault(hook_name, []).append(callback)
+        self._manager._hook_owners.setdefault(hook_name, {})[id(callback)] = (
+            self.manifest.key or self.manifest.name
+        )
         logger.debug("Plugin %s registered hook: %s", self.manifest.name, hook_name)
 
     # -- middleware registration -------------------------------------------
@@ -1270,6 +1380,10 @@ class PluginManager:
     def __init__(self) -> None:
         self._plugins: Dict[str, LoadedPlugin] = {}
         self._hooks: Dict[str, List[Callable]] = {}
+        # Callback identity -> owner. Legacy subsystems append directly to
+        # ``_hooks``; an index-parallel list would become misaligned and could
+        # attribute a critical plugin's failure to the wrong callback.
+        self._hook_owners: Dict[str, Dict[int, str]] = {}
         self._middleware: Dict[str, List[Callable]] = {}
         self._plugin_tool_names: Set[str] = set()
         self._plugin_platform_names: Set[str] = set()
@@ -1311,6 +1425,7 @@ class PluginManager:
         if force:
             self._plugins.clear()
             self._hooks.clear()
+            self._hook_owners.clear()
             self._middleware.clear()
             self._plugin_tool_names.clear()
             self._plugin_platform_names.clear()
@@ -1945,6 +2060,80 @@ class PluginManager:
                 )
         return results
 
+    def _resolve_critical_plugin_owner(self, policy: FailClosedPluginPolicy) -> str:
+        """Validate a critical plugin and return its registration owner key."""
+        loaded = self._plugins.get(policy.plugin)
+        if loaded is None:
+            matches = [
+                item for item in self._plugins.values()
+                if item.manifest.name == policy.plugin
+            ]
+            if len(matches) == 1:
+                loaded = matches[0]
+        if loaded is None:
+            raise CriticalPluginPolicyError(
+                f"critical plugin {policy.plugin!r} is missing"
+            )
+        if not loaded.enabled or loaded.module is None or loaded.error:
+            raise CriticalPluginPolicyError(
+                f"critical plugin {policy.plugin!r} is not healthy/enabled"
+            )
+
+        owner = loaded.manifest.key or loaded.manifest.name
+        for hook_name in policy.required_hooks:
+            owners = self._hook_owners.get(hook_name, {})
+            callbacks = self._hooks.get(hook_name, [])
+            if not any(owners.get(id(callback)) == owner for callback in callbacks):
+                raise CriticalPluginPolicyError(
+                    f"critical plugin {policy.plugin!r} did not register required hook {hook_name!r}"
+                )
+        return owner
+
+    def invoke_hook_fail_closed(
+        self,
+        hook_name: str,
+        *,
+        critical_owners: Set[str],
+        **kwargs: Any,
+    ) -> List[Any]:
+        """Invoke a hook while propagating failures from named critical owners."""
+        kwargs.setdefault("telemetry_schema_version", OBSERVER_SCHEMA_VERSION)
+        callbacks = self._hooks.get(hook_name, [])
+        owners = self._hook_owners.get(hook_name, {})
+        results: List[Any] = []
+        for callback in callbacks:
+            owner = owners.get(id(callback), "")
+            try:
+                result = callback(**kwargs)
+            except Exception as exc:
+                if owner in critical_owners:
+                    raise CriticalPluginHookError(
+                        f"critical plugin {owner!r} hook failed"
+                    ) from exc
+                logger.warning(
+                    "Hook '%s' callback %s raised: %s",
+                    hook_name,
+                    getattr(callback, "__name__", repr(callback)),
+                    exc,
+                )
+                continue
+
+            if owner in critical_owners and result is not None:
+                valid = isinstance(result, dict) and result.get("action") in {
+                    "block", "approve"
+                }
+                if valid and result.get("action") == "block":
+                    valid = isinstance(result.get("message"), str) and bool(
+                        result.get("message", "").strip()
+                    )
+                if not valid:
+                    raise CriticalPluginHookError(
+                        f"critical plugin {owner!r} returned a malformed directive"
+                    )
+            if result is not None:
+                results.append(result)
+        return results
+
     def has_hook(self, hook_name: str) -> bool:
         """Return True when at least one callback is registered for a hook."""
         return bool(self._hooks.get(hook_name))
@@ -2161,17 +2350,56 @@ def _get_pre_tool_call_directive_details(
             message=fmt.format(tool_name=tool_name),
         )
 
-    hook_results = invoke_hook(
-        "pre_tool_call",
-        tool_name=tool_name,
-        args=args if isinstance(args, dict) else {},
-        task_id=task_id,
-        session_id=session_id,
-        tool_call_id=tool_call_id,
-        turn_id=turn_id,
-        api_request_id=api_request_id,
-        middleware_trace=list(middleware_trace or []),
-    )
+    try:
+        policies = _fail_closed_policies_for_tool(tool_name)
+    except CriticalPluginPolicyError as exc:
+        return _PreToolCallDirective(
+            action="block",
+            message=f"BLOCKED: critical plugin configuration failure: {exc}",
+        )
+
+    if policies:
+        manager = get_plugin_manager()
+        try:
+            manager.discover_and_load()
+            critical_owners = {
+                manager._resolve_critical_plugin_owner(policy)
+                for policy in policies
+            }
+            hook_results = manager.invoke_hook_fail_closed(
+                "pre_tool_call",
+                critical_owners=critical_owners,
+                tool_name=tool_name,
+                args=args if isinstance(args, dict) else {},
+                task_id=task_id,
+                session_id=session_id,
+                tool_call_id=tool_call_id,
+                turn_id=turn_id,
+                api_request_id=api_request_id,
+                middleware_trace=list(middleware_trace or []),
+            )
+        except (CriticalPluginPolicyError, CriticalPluginHookError) as exc:
+            return _PreToolCallDirective(
+                action="block",
+                message=f"BLOCKED: critical plugin hook failed: {exc}",
+            )
+        except Exception:
+            return _PreToolCallDirective(
+                action="block",
+                message="BLOCKED: critical pre_tool_call gate failed",
+            )
+    else:
+        hook_results = invoke_hook(
+            "pre_tool_call",
+            tool_name=tool_name,
+            args=args if isinstance(args, dict) else {},
+            task_id=task_id,
+            session_id=session_id,
+            tool_call_id=tool_call_id,
+            turn_id=turn_id,
+            api_request_id=api_request_id,
+            middleware_trace=list(middleware_trace or []),
+        )
 
     for result in hook_results:
         if not isinstance(result, dict):

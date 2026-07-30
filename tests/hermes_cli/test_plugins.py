@@ -21,6 +21,7 @@ from hermes_cli.plugins import (
     get_pre_verify_continue_message,
     has_middleware,
     resolve_plugin_command_result,
+    resolve_pre_tool_block,
 )
 from hermes_cli.middleware import (
     VALID_MIDDLEWARE,
@@ -442,6 +443,226 @@ class TestResolvePreToolBlock:
         monkeypatch.setattr("tools.approval.request_tool_approval", _boom)
         msg = resolve_pre_tool_block("terminal", {})
         assert msg is not None and "gate failed" in msg  # fail-closed
+
+
+class TestFailClosedPluginPolicy:
+    """Critical profile policy must block instead of inheriting hook fail-open."""
+
+    @staticmethod
+    def _write_config(home: Path, fail_closed: object, *, enabled=None) -> None:
+        home.mkdir(parents=True, exist_ok=True)
+        plugins = {"fail_closed": fail_closed}
+        if enabled is not None:
+            plugins["enabled"] = enabled
+        (home / "config.yaml").write_text(
+            yaml.safe_dump({"plugins": plugins}), encoding="utf-8"
+        )
+
+    @staticmethod
+    def _policy() -> dict:
+        return {
+            "critical_gate": {
+                "protected_tools": ["write_file", "patch"],
+                "required_hooks": ["pre_tool_call", "post_tool_call"],
+            }
+        }
+
+    def test_missing_critical_plugin_blocks_protected_tool(self, tmp_path, monkeypatch):
+        home = tmp_path / "hermes"
+        self._write_config(home, self._policy(), enabled=["critical_gate"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", PluginManager())
+
+        message = resolve_pre_tool_block(
+            "write_file", {"path": "knowledge/research/report.md"}, session_id="s1"
+        )
+
+        assert message is not None
+        assert "critical_gate" in message
+        assert "missing" in message.lower()
+
+    def test_missing_critical_plugin_does_not_block_unprotected_tool(self, tmp_path, monkeypatch):
+        home = tmp_path / "hermes"
+        self._write_config(home, self._policy(), enabled=["critical_gate"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", PluginManager())
+
+        assert resolve_pre_tool_block("read_file", {"path": "source.md"}, session_id="s1") is None
+
+    def test_missing_required_post_hook_blocks(self, tmp_path, monkeypatch):
+        home = tmp_path / "hermes"
+        plugins_dir = home / "plugins"
+        _make_plugin_dir(
+            plugins_dir,
+            "critical_gate",
+            register_body="ctx.register_hook('pre_tool_call', lambda **kw: None)",
+        )
+        self._write_config(home, self._policy(), enabled=["critical_gate"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        manager = PluginManager()
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", manager)
+        manager.discover_and_load()
+
+        message = resolve_pre_tool_block("write_file", {"path": "reports/x.md"}, session_id="s1")
+
+        assert message is not None
+        assert "post_tool_call" in message
+
+    def test_critical_pre_tool_exception_blocks(self, tmp_path, monkeypatch):
+        home = tmp_path / "hermes"
+        plugins_dir = home / "plugins"
+        _make_plugin_dir(
+            plugins_dir,
+            "critical_gate",
+            register_body=(
+                "ctx.register_hook('pre_tool_call', lambda **kw: 1 / 0)\n"
+                "    ctx.register_hook('post_tool_call', lambda **kw: None)"
+            ),
+        )
+        self._write_config(home, self._policy(), enabled=["critical_gate"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        manager = PluginManager()
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", manager)
+        manager.discover_and_load()
+
+        message = resolve_pre_tool_block("write_file", {"path": "reports/x.md"}, session_id="s1")
+
+        assert message is not None
+        assert "hook failed" in message.lower()
+        assert "critical_gate" in message
+
+    def test_legacy_unowned_hook_cannot_shift_critical_owner_attribution(
+        self, tmp_path, monkeypatch
+    ):
+        home = tmp_path / "hermes"
+        plugins_dir = home / "plugins"
+        _make_plugin_dir(
+            plugins_dir,
+            "critical_gate",
+            register_body=(
+                "ctx.register_hook('pre_tool_call', lambda **kw: 1 / 0)\n"
+                "    ctx.register_hook('post_tool_call', lambda **kw: None)"
+            ),
+        )
+        self._write_config(home, self._policy(), enabled=["critical_gate"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        manager = PluginManager()
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", manager)
+        manager.discover_and_load()
+        manager._hooks["pre_tool_call"].insert(0, lambda **kwargs: None)
+
+        message = resolve_pre_tool_block(
+            "write_file", {"path": "reports/x.md"}, session_id="s1"
+        )
+
+        assert message is not None
+        assert "hook failed" in message.lower()
+        assert "critical_gate" in message
+
+    def test_stale_owner_metadata_without_live_callback_blocks(
+        self, tmp_path, monkeypatch
+    ):
+        home = tmp_path / "hermes"
+        plugins_dir = home / "plugins"
+        _make_plugin_dir(
+            plugins_dir,
+            "critical_gate",
+            register_body=(
+                "ctx.register_hook('pre_tool_call', lambda **kw: None)\n"
+                "    ctx.register_hook('post_tool_call', lambda **kw: None)"
+            ),
+        )
+        self._write_config(home, self._policy(), enabled=["critical_gate"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        manager = PluginManager()
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", manager)
+        manager.discover_and_load()
+        manager._hooks["pre_tool_call"].clear()
+
+        message = resolve_pre_tool_block(
+            "write_file", {"path": "reports/x.md"}, session_id="s1"
+        )
+
+        assert message is not None
+        assert "required hook" in message.lower()
+        assert "pre_tool_call" in message
+
+    def test_malformed_critical_directive_blocks(self, tmp_path, monkeypatch):
+        home = tmp_path / "hermes"
+        plugins_dir = home / "plugins"
+        _make_plugin_dir(
+            plugins_dir,
+            "critical_gate",
+            register_body=(
+                "ctx.register_hook('pre_tool_call', lambda **kw: {'action': 'block'})\n"
+                "    ctx.register_hook('post_tool_call', lambda **kw: None)"
+            ),
+        )
+        self._write_config(home, self._policy(), enabled=["critical_gate"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        manager = PluginManager()
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", manager)
+        manager.discover_and_load()
+
+        message = resolve_pre_tool_block("write_file", {"path": "reports/x.md"}, session_id="s1")
+
+        assert message is not None
+        assert "malformed" in message.lower()
+
+    def test_noncritical_hook_exception_remains_fail_open(self, tmp_path, monkeypatch):
+        home = tmp_path / "hermes"
+        plugins_dir = home / "plugins"
+        _make_plugin_dir(
+            plugins_dir,
+            "observer",
+            register_body="ctx.register_hook('pre_tool_call', lambda **kw: 1 / 0)",
+        )
+        self._write_config(home, {}, enabled=["observer"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        manager = PluginManager()
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", manager)
+        manager.discover_and_load()
+
+        assert resolve_pre_tool_block("write_file", {"path": "reports/x.md"}, session_id="s1") is None
+
+    def test_profile_without_fail_closed_config_dispatches_normally(self, tmp_path, monkeypatch):
+        home = tmp_path / "hermes"
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text(
+            yaml.safe_dump({"plugins": {"enabled": []}}), encoding="utf-8"
+        )
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", PluginManager())
+
+        assert resolve_pre_tool_block("write_file", {"path": "reports/x.md"}, session_id="s1") is None
+
+    def test_malformed_fail_closed_config_blocks(self, tmp_path, monkeypatch):
+        home = tmp_path / "hermes"
+        self._write_config(home, ["critical_gate"], enabled=["critical_gate"])
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", PluginManager())
+
+        message = resolve_pre_tool_block("write_file", {"path": "reports/x.md"}, session_id="s1")
+
+        assert message is not None
+        assert "configuration" in message.lower()
+
+    def test_syntactically_unreadable_config_blocks(self, tmp_path, monkeypatch):
+        home = tmp_path / "hermes"
+        home.mkdir(parents=True)
+        (home / "config.yaml").write_text(
+            "plugins:\n  fail_closed: [\n", encoding="utf-8"
+        )
+        monkeypatch.setenv("HERMES_HOME", str(home))
+        monkeypatch.setattr("hermes_cli.plugins._plugin_manager", PluginManager())
+
+        message = resolve_pre_tool_block(
+            "write_file", {"path": "reports/x.md"}, session_id="s1"
+        )
+
+        assert message is not None
+        assert "configuration" in message.lower()
+        assert "unreadable" in message.lower()
 
 
 class TestGetPreVerifyContinueMessage:

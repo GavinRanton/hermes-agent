@@ -2586,7 +2586,12 @@ def invoke_tool(agent, function_name: str, function_args: dict, effective_task_i
                 middleware_trace=list(_tool_middleware_trace),
             )
         except Exception:
-            block_message = None
+            try:
+                from hermes_cli.plugins import get_pre_tool_resolution_failure_block
+
+                block_message = get_pre_tool_resolution_failure_block(function_name)
+            except Exception:
+                block_message = "BLOCKED: critical pre_tool_call gate failed"
     if block_message is not None:
         result = json.dumps({"error": block_message}, ensure_ascii=False)
         try:

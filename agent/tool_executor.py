@@ -429,7 +429,12 @@ def _run_agent_tool_execution_middleware(
                         middleware_trace=list(state["middleware_trace"]),
                     )
                 except Exception:
-                    return None
+                    try:
+                        from hermes_cli.plugins import get_pre_tool_resolution_failure_block
+
+                        return get_pre_tool_resolution_failure_block(function_name)
+                    except Exception:
+                        return "BLOCKED: critical pre_tool_call gate failed"
 
             block_message = (
                 _resolve_pre_tool_block()

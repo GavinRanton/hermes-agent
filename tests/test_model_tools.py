@@ -240,6 +240,62 @@ class TestPreToolCallBlocking:
         assert observed["pre_tool_args"]["path"] == "approved.txt"
         assert observed["dispatch_args"]["path"] == "approved.txt"
 
+    def test_critical_resolver_exception_blocks_and_skips_dispatch(self, monkeypatch):
+        dispatch_called = False
+
+        def fake_dispatch(*args, **kwargs):
+            nonlocal dispatch_called
+            dispatch_called = True
+            return json.dumps({"ok": True})
+
+        monkeypatch.setattr(
+            "hermes_cli.plugins.resolve_pre_tool_block",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("resolver crashed")),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins.should_fail_closed_for_tool",
+            lambda tool_name: tool_name == "write_file",
+            raising=False,
+        )
+        monkeypatch.setattr("model_tools.registry.dispatch", fake_dispatch)
+
+        result = json.loads(
+            handle_function_call(
+                "write_file",
+                {"path": "reports/x.md", "content": "unsafe"},
+                session_id="s1",
+                tool_call_id="tc1",
+            )
+        )
+
+        assert not dispatch_called
+        assert "critical pre_tool_call gate failed" in result["error"].lower()
+
+    def test_noncritical_resolver_exception_remains_fail_open(self, monkeypatch):
+        monkeypatch.setattr(
+            "hermes_cli.plugins.resolve_pre_tool_block",
+            lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("observer crashed")),
+        )
+        monkeypatch.setattr(
+            "hermes_cli.plugins.should_fail_closed_for_tool",
+            lambda tool_name: False,
+            raising=False,
+        )
+        monkeypatch.setattr(
+            "model_tools.registry.dispatch", lambda *args, **kwargs: json.dumps({"ok": True})
+        )
+
+        result = json.loads(
+            handle_function_call(
+                "write_file",
+                {"path": "notes/x.md", "content": "safe"},
+                session_id="s1",
+                tool_call_id="tc1",
+            )
+        )
+
+        assert result == {"ok": True}
+
 
 
 # =========================================================================

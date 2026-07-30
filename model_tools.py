@@ -1258,6 +1258,15 @@ def handle_function_call(
                 )
             except Exception as _hook_err:
                 logger.debug("pre_tool_call hook error: %s", _hook_err)
+                try:
+                    from hermes_cli.plugins import get_pre_tool_resolution_failure_block
+
+                    block_message = get_pre_tool_resolution_failure_block(function_name)
+                except Exception:
+                    # A present-but-unreadable critical policy cannot be safely
+                    # distinguished from an unprotected tool. Block rather
+                    # than recreate the hook system's historical fail-open gap.
+                    block_message = "BLOCKED: critical pre_tool_call gate failed"
 
             if block_message is not None:
                 result = tool_error(block_message)
